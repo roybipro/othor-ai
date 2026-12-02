@@ -47,9 +47,11 @@ def _doctor() -> ModuleType:
 
 
 @pytest.fixture
-def doctor(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    """A machine where everything passes: tools installed, daemon up, macOS, ports free."""
+def doctor(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ModuleType:
+    """A machine where everything passes: tools installed, daemon up, macOS, ports free,
+    and no .env (so a developer's own .env can't leak into the tests)."""
     mod = _doctor()
+    monkeypatch.setattr(mod, "DOTENV", tmp_path / ".env")
     for var, _, _ in mod.PORTS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.delenv("WSL_INTEROP", raising=False)
@@ -228,6 +230,98 @@ def test_bad_overrides(
     out = "\n".join(lines(doctor))
     assert problem in out
     assert doctor.main() == 1
+
+
+def _record_ports(mod: ModuleType, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    checked: list[int] = []
+
+    def port_free(port: int) -> bool:
+        checked.append(port)
+        return True
+
+    monkeypatch.setattr(mod, "port_free", port_free)
+    return checked
+
+
+def test_dotenv_overrides_are_honoured(doctor: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    doctor.DOTENV.write_text("OTHOR_APP_PORT=9000\nOTHOR_ERP_DB_PORT=3310  # MySQL\n")
+    checked = _record_ports(doctor, monkeypatch)
+    out = lines(doctor)
+    assert checked == [9000, 8026, 1026, 5442, 5443, 3310]
+    assert "✓ Port 9000 (OTHOR_APP_PORT in .env) free for the app" in out
+    assert "✓ Port 8026 free for the test mailbox" in out
+
+
+def test_the_shell_wins_over_dotenv_as_in_compose(
+    doctor: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doctor.DOTENV.write_text("OTHOR_APP_PORT=9000\nOTHOR_MAILPIT_PORT=9026\n")
+    monkeypatch.setenv("OTHOR_APP_PORT", "9100")
+    monkeypatch.setenv("OTHOR_MAILPIT_PORT", "")  # set but empty: Compose's `:-` default
+    checked = _record_ports(doctor, monkeypatch)
+    out = lines(doctor)
+    assert checked[:2] == [9100, 8026]
+    assert "✓ Port 9100 (OTHOR_APP_PORT) free for the app" in out
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("OTHOR_APP_PORT=9000", {"OTHOR_APP_PORT": "9000"}),
+        ("export OTHOR_APP_PORT=9000", {"OTHOR_APP_PORT": "9000"}),
+        ("OTHOR_APP_PORT=9000      # the app", {"OTHOR_APP_PORT": "9000"}),
+        ("OTHOR_APP_PORT='9000'", {"OTHOR_APP_PORT": "9000"}),
+        ('OTHOR_APP_PORT="9000" # quoted', {"OTHOR_APP_PORT": "9000"}),
+        ("OTHOR_SECRET=a#b", {"OTHOR_SECRET": "a#b"}),  # no space: not a comment
+        ("# OTHOR_APP_PORT=9000\n\n   \nNOT_A_PAIR", {}),
+        ("OTHOR_APP_PORT=", {"OTHOR_APP_PORT": ""}),
+    ],
+)
+def test_read_dotenv_reads_it_like_compose(
+    doctor: ModuleType, text: str, expected: dict[str, str]
+) -> None:
+    doctor.DOTENV.write_text(text + "\n")
+    assert doctor.read_dotenv(doctor.DOTENV) == expected
+
+
+def test_no_dotenv_is_fine(doctor: ModuleType) -> None:
+    assert not doctor.DOTENV.exists()
+    assert doctor.read_dotenv(doctor.DOTENV) == {}
+    assert doctor.main() == 0
+
+
+def test_the_shipped_example_parses(doctor: ModuleType) -> None:
+    """`make dev` copies .env.example to .env, inline comments and all."""
+    values = doctor.read_dotenv(ROOT / ".env.example")
+    assert values["OTHOR_SECRET_KEY"] == "change-me"
+    assert values["OTHOR_SMTP_URL"] == "smtp://localhost:1026"
+
+
+def test_dotenv_is_the_one_compose_reads() -> None:
+    mod = _doctor()
+    assert mod.DOTENV == ROOT / ".env"
+    assert (mod.DOTENV.parent / "docker-compose.yml").is_file()
+
+
+def test_bad_port_in_dotenv_says_to_edit_dotenv(doctor: ModuleType) -> None:
+    doctor.DOTENV.write_text("OTHOR_APP_PORT=80OO\n")
+    out = lines(doctor)
+    i = out.index("✗ OTHOR_APP_PORT='80OO' in .env isn't a port number.")
+    assert out[i + 1] == "    Set OTHOR_APP_PORT to a number from 1 to 65535 in .env."
+    assert doctor.main() == 1
+
+
+def test_taken_port_from_dotenv_offers_both_fixes(
+    doctor: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doctor.DOTENV.write_text("OTHOR_APP_PORT=9000\n")
+    monkeypatch.setattr(doctor, "port_free", lambda port: port != 9000)
+    out = lines(doctor)
+    i = out.index("✗ Port 9000 (OTHOR_APP_PORT in .env) is taken. Free it, or run:")
+    assert out[i + 1 : i + 3] == [
+        "    OTHOR_APP_PORT=9080 make demo",
+        "    (or change OTHOR_APP_PORT to 9080 in .env)",
+    ]
 
 
 class _Socket:
